@@ -1,0 +1,7 @@
+Package {
+    name: "blood_playground"
+    version: "0.1.0"
+    entry: "blood_playground.main"
+    test_deps: []
+    deps: [Dep { name: "verify", source: .Blood }]
+}

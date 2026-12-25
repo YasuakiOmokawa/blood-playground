@@ -1,0 +1,133 @@
+namespace blood_playground.current_company
+
+pub const COMPANIES: u64 = 3
+pub const TXS: u64 = 3
+
+@derive(Copy, Eq)
+pub enum Op { RemovedFrom { company: u64 }, SwitchTo { company: u64 } }
+
+@derive(Copy, Eq)
+pub enum Weakening { AsImplemented, RemovalSkipsUserLock, SwitchSkipsMembershipLock }
+
+@derive(Copy, Eq, Hash)
+pub enum Phase { Idle, LockUser, TakeSnapshot, WriteCurrent, Commit, Done }
+
+@derive(Copy, Eq, Hash)
+pub struct State {
+    pub member_of: [bool; 3],
+    pub current: u64,
+    pub membership_lock: [u8; 3],
+    pub user_lock: u8,
+    pub phase: [Phase; 3],
+    pub seen_member_of: [[bool; 3]; 3],
+    pub seen_current: [u64; 3],
+    pub next_current: [u64; 3],
+}
+
+@derive(Copy, Eq, Hash)
+pub struct Act { pub tx: u64 }
+
+@derive(Copy)
+pub struct CurrentCompany { pub ops: [Op; 3], pub weakening: Weakening }
+
+priv fn holder(tx: u64) -> u8 { tx.to_u8() + 1 }
+
+priv fn finish(s: State, tx: u64) -> State {
+    let n = s
+    for c in 0..COMPANIES { if n.membership_lock[c] == holder(tx) { n.membership_lock[c] = 0 } }
+    if n.user_lock == holder(tx) { n.user_lock = 0 }
+    n.seen_member_of[tx] = [false, false, false]
+    n.seen_current[tx] = 0
+    n.next_current[tx] = 0
+    n.phase[tx] = .Done
+    n
+}
+
+priv fn oldest_joined(rows: [bool; 3]) -> u64 {
+    for c in 0..COMPANIES { if rows[c] { return c } }
+    COMPANIES
+}
+
+priv fn begin(m: CurrentCompany, s: State, tx: u64) -> Option<State> {
+    let n = s
+    let company = match m.ops[tx] { .RemovedFrom { company } => company, .SwitchTo { company } => company }
+    let skips_lock = m.ops[tx] is .SwitchTo { .. } && m.weakening == .SwitchSkipsMembershipLock
+    if !skips_lock && s.membership_lock[company] != 0 { return .None }
+    if !s.member_of[company] { return .Some(finish(s, tx)) }
+    if !skips_lock { n.membership_lock[company] = holder(tx) }
+    let skips_user = m.ops[tx] is .RemovedFrom { .. } && m.weakening == .RemovalSkipsUserLock
+    n.phase[tx] = if skips_user { .TakeSnapshot } else { .LockUser }
+    .Some(n)
+}
+
+pub fn advance(m: CurrentCompany, s: State, tx: u64) -> Option<State> {
+    let n = s
+    match s.phase[tx] {
+        .Idle => begin(m, s, tx),
+        .LockUser => {
+            if s.user_lock != 0 { return .None }
+            n.user_lock = holder(tx)
+            n.phase[tx] = .TakeSnapshot
+            .Some(n)
+        },
+        .TakeSnapshot => {
+            n.seen_member_of[tx] = s.member_of
+            if m.ops[tx] is .RemovedFrom { company } { n.seen_member_of[tx][company] = false }
+            n.seen_current[tx] = s.current
+            n.phase[tx] = .WriteCurrent
+            .Some(n)
+        },
+        .WriteCurrent => {
+            n.next_current[tx] = s.current
+            n.phase[tx] = .Commit
+            match m.ops[tx] {
+                .SwitchTo { company } => { n.next_current[tx] = company },
+                .RemovedFrom { company } => {
+                    if s.seen_current[tx] != company { return .Some(n) }
+                    if s.user_lock != 0 && s.user_lock != holder(tx) { return .None }
+                    n.user_lock = holder(tx)
+                    if s.current == company { n.next_current[tx] = oldest_joined(s.seen_member_of[tx]) }
+                },
+            }
+            .Some(n)
+        },
+        .Commit => {
+            if m.ops[tx] is .RemovedFrom { company } { n.member_of[company] = false }
+            if s.user_lock == holder(tx) { n.current = s.next_current[tx] }
+            .Some(finish(n, tx))
+        },
+        .Done => .None,
+    }
+}
+
+impl verify.Model<State, Act> for CurrentCompany {
+    fn init(_m: Self, mut out: Vec<State>) {
+        for current in 0..COMPANIES {
+            out.push(State {
+                member_of: [true, true, true], current, membership_lock: [0, 0, 0], user_lock: 0,
+                phase: [.Idle, .Idle, .Idle],
+                seen_member_of: [[false, false, false], [false, false, false], [false, false, false]],
+                seen_current: [0, 0, 0], next_current: [0, 0, 0],
+            })
+        }
+    }
+    fn actions(m: Self, s: State, mut out: Vec<Act>) {
+        for tx in 0..TXS { if advance(m, s, tx) is .Some(_) { out.push(Act { tx }) } }
+    }
+    fn step(m: Self, s: State, a: Act) -> Option<State> { advance(m, s, a.tx) }
+    fn check(m: Self, s: State, mut broken: Vec<verify.FailureId>) {
+        if s.current >= COMPANIES || !s.member_of[s.current] {
+            broken.push(verify.FailureId.invariant("current", verify.FailureKind.Custom("not-a-member")))
+        }
+        let unfinished = false
+        for tx in 0..TXS {
+            if advance(m, s, tx) is .Some(_) { return }
+            if !(s.phase[tx] is .Done) { unfinished = true }
+        }
+        if unfinished { broken.push(verify.FailureId.invariant("locks", verify.FailureKind.Custom("deadlock"))) }
+    }
+}
+
+pub fn explore(m: CurrentCompany) -> verify.Proof<Act> {
+    verify.spec<CurrentCompany, State, Act>(m).try_explore(.{ name: "current-company" }).verdict
+}

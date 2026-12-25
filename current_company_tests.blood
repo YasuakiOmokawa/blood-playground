@@ -1,0 +1,24 @@
+namespace blood_playground.current_company_tests
+
+priv fn explore(ops: [blood_playground.current_company.Op; 3], weakening: blood_playground.current_company.Weakening) -> verify.Proof<blood_playground.current_company.Act> {
+    blood_playground.current_company.explore(blood_playground.current_company.CurrentCompany { ops, weakening })
+}
+
+priv fn leaves_a_removed_company_current(proof: verify.Proof<blood_playground.current_company.Act>) -> bool {
+    if proof is .Violated { id, .. } { id.op == "current" } else { false }
+}
+
+test "removals and switches never leave a removed company current, and never deadlock" {
+    for a in 0..2 { for b in 0..2 { for c in 0..3 {
+        assert explore([.RemovedFrom { company: a }, .RemovedFrom { company: b }, .SwitchTo { company: c }], .AsImplemented) is .Proved { .. }
+        assert explore([.RemovedFrom { company: a }, .SwitchTo { company: b }, .SwitchTo { company: c }], .AsImplemented) is .Proved { .. }
+    } } }
+}
+
+test "without the user lock, two removals leave a removed company current" {
+    assert leaves_a_removed_company_current(explore([.RemovedFrom { company: 0 }, .RemovedFrom { company: 1 }, .SwitchTo { company: 2 }], .RemovalSkipsUserLock))
+}
+
+test "without the membership lock, a switch lands on a removed company" {
+    assert leaves_a_removed_company_current(explore([.RemovedFrom { company: 0 }, .RemovedFrom { company: 1 }, .SwitchTo { company: 0 }], .SwitchSkipsMembershipLock))
+}

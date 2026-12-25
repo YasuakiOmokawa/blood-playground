@@ -1,0 +1,286 @@
+namespace blood_playground.owners
+
+pub const TXS: u64 = 5
+pub const USERS: u64 = 3
+
+@derive(Copy, Eq, Hash)
+pub enum Role { Absent, Admin, Owner }
+
+@derive(Copy, Eq)
+pub enum Op {
+    Unused,
+    Promote { target: u64, by: u64 },
+    Transfer { from: u64, to: u64 },
+    Demote { target: u64, by: u64 },
+    Leave { who: u64 },
+    JoinAsOwner { who: u64 },
+}
+
+@derive(Copy, Eq)
+pub enum Locking { NoLock, OwnerRows, CompanyRow }
+
+@derive(Copy, Eq, Hash)
+pub enum Phase { Idle, Guarded, Locking, Write, WriteSecond, Count, Commit, Done }
+
+@derive(Copy, Eq, Hash)
+pub struct State {
+    pub committed: [Role; 3],
+    pub row_lock: [u8; 3],
+    pub company_lock: u8,
+    pub phase: [Phase; 5],
+    pub to_lock: [u8; 5],
+}
+
+@derive(Copy, Eq, Hash)
+pub enum Act { Step { tx: u64 }, AbortDeadlocked { tx: u64 } }
+
+@derive(Copy)
+pub struct Owners {
+    pub initial: [Role; 3],
+    pub ops: [Op; 5],
+    pub locking: Locking,
+    pub deadlock_is_failure: bool = false,
+}
+
+priv fn bit(user: u64) -> u8 { if user == 0 { 1 } else if user == 1 { 2 } else { 4 } }
+priv fn holder(tx: u64) -> u8 { tx.to_u8() + 1 }
+
+priv fn guard_passes(op: Op, s: State) -> bool {
+    match op {
+        .Unused => false,
+        .Promote { target, by } => s.committed[by] == .Owner && s.committed[target] == .Admin,
+        .Transfer { from, to } => s.committed[from] == .Owner && s.committed[to] == .Admin,
+        .Demote { target, by } => s.committed[by] == .Owner && s.committed[target] == .Owner,
+        .Leave { who } => s.committed[who] != .Absent,
+        .JoinAsOwner { who } => s.committed[who] == .Absent,
+    }
+}
+
+priv fn owners_seen(s: State) -> u8 {
+    let mask: u8 = 0
+    for u in 0..USERS { if s.committed[u] == .Owner { mask |= bit(u) } }
+    mask
+}
+
+priv fn first_write(op: Op) -> (u64, Role) {
+    match op {
+        .Promote { target, .. } => (target, Role.Owner),
+        .Transfer { to, .. } => (to, Role.Owner),
+        .Demote { target, .. } => (target, Role.Admin),
+        .Leave { who } => (who, Role.Absent),
+        .JoinAsOwner { who } => (who, Role.Owner),
+        .Unused => (0, Role.Absent),
+    }
+}
+
+priv fn written_by(op: Op, s: State) -> [Role; 3] {
+    let rows = s.committed
+    let first = first_write(op)
+    rows[first.0] = first.1
+    if op is .Transfer { from, .. } { rows[from] = .Admin }
+    rows
+}
+
+pub fn owner_count(rows: [Role; 3]) -> u64 {
+    let n: u64 = 0
+    for u in 0..USERS { if rows[u] == .Owner { n += 1 } }
+    n
+}
+
+priv fn finish(s: State, tx: u64) -> State {
+    let n = s
+    for u in 0..USERS { if n.row_lock[u] == holder(tx) { n.row_lock[u] = 0 } }
+    if n.company_lock == holder(tx) { n.company_lock = 0 }
+    n.to_lock[tx] = 0
+    n.phase[tx] = .Done
+    n
+}
+
+priv fn free_for(s: State, user: u64, tx: u64) -> bool {
+    s.row_lock[user] == 0 || s.row_lock[user] == holder(tx)
+}
+
+priv fn lock_next_owner_row(s: State, tx: u64) -> Option<State> {
+    let n = s
+    for u in 0..USERS {
+        if (s.to_lock[tx] & bit(u)) != 0 {
+            if !free_for(s, u, tx) { return .None }
+            if s.committed[u] != .Absent { n.row_lock[u] = holder(tx) }
+            n.to_lock[tx] = s.to_lock[tx] ^ bit(u)
+            if n.to_lock[tx] == 0 { n.phase[tx] = .Write }
+            return .Some(n)
+        }
+    }
+    n.phase[tx] = .Write
+    .Some(n)
+}
+
+priv fn write_row(s: State, tx: u64, user: u64, next: Phase) -> Option<State> {
+    if !free_for(s, user, tx) { return .None }
+    if s.committed[user] == .Absent { return .Some(finish(s, tx)) }
+    let n = s
+    n.row_lock[user] = holder(tx)
+    n.phase[tx] = next
+    .Some(n)
+}
+
+pub fn advance(m: Owners, s: State, tx: u64) -> Option<State> {
+    let op = m.ops[tx]
+    let n = s
+    match s.phase[tx] {
+        .Idle => {
+            if !guard_passes(op, s) { return .None }
+            n.phase[tx] = .Guarded
+            .Some(n)
+        },
+        .Guarded => if op is .JoinAsOwner { .. } { n.phase[tx] = .Write; .Some(n) } else { match m.locking {
+            .NoLock => { n.phase[tx] = .Write; .Some(n) },
+            .OwnerRows => { n.to_lock[tx] = owners_seen(s); n.phase[tx] = .Locking; .Some(n) },
+            .CompanyRow => {
+                if s.company_lock != 0 { return .None }
+                n.company_lock = holder(tx)
+                n.phase[tx] = .Write
+                .Some(n)
+            },
+        } },
+        .Locking => lock_next_owner_row(s, tx),
+        .Write => {
+            if op is .JoinAsOwner { who } {
+                if !free_for(s, who, tx) { return .None }
+                if s.committed[who] != .Absent { return .Some(finish(s, tx)) }
+                n.row_lock[who] = holder(tx)
+                n.phase[tx] = .Commit
+                return .Some(n)
+            }
+            let next: Phase = if op is .Transfer { .. } { .WriteSecond } else { .Count }
+            write_row(s, tx, first_write(op).0, next)
+        },
+        .WriteSecond => if op is .Transfer { from, .. } { write_row(s, tx, from, .Count) } else { .None },
+        .Count => {
+            if owner_count(written_by(op, s)) == 0 { return .Some(finish(s, tx)) }
+            n.phase[tx] = .Commit
+            .Some(n)
+        },
+        .Commit => { n.committed = written_by(op, s); .Some(finish(n, tx)) },
+        .Done => .None,
+    }
+}
+
+priv fn in_transaction(p: Phase) -> bool { !(p is .Idle | .Guarded | .Done) }
+
+pub fn is_deadlocked(m: Owners, s: State) -> bool {
+    let open: u64 = 0
+    for tx in 0..TXS {
+        if in_transaction(s.phase[tx]) {
+            open += 1
+            if advance(m, s, tx) is .Some(_) { return false }
+        }
+    }
+    open > 0
+}
+
+impl verify.Model<State, Act> for Owners {
+    fn init(m: Self, mut out: Vec<State>) {
+        out.push(State {
+            committed: m.initial, row_lock: [0, 0, 0], company_lock: 0,
+            phase: [.Idle, .Idle, .Idle, .Idle, .Idle], to_lock: [0, 0, 0, 0, 0],
+        })
+    }
+    fn actions(m: Self, s: State, mut out: Vec<Act>) {
+        for tx in 0..TXS { if advance(m, s, tx) is .Some(_) { out.push(.Step { tx }) } }
+        if is_deadlocked(m, s) {
+            for tx in 0..TXS { if in_transaction(s.phase[tx]) { out.push(.AbortDeadlocked { tx }) } }
+        }
+    }
+    fn step(m: Self, s: State, a: Act) -> Option<State> {
+        match a {
+            .Step { tx } => advance(m, s, tx),
+            .AbortDeadlocked { tx } => if is_deadlocked(m, s) && in_transaction(s.phase[tx]) { .Some(finish(s, tx)) } else { .None },
+        }
+    }
+    fn check(m: Self, s: State, mut broken: Vec<verify.FailureId>) {
+        if owner_count(s.committed) == 0 { broken.push(verify.FailureId.invariant("owners", verify.FailureKind.Custom("no-owner-left"))) }
+        if m.deadlock_is_failure && is_deadlocked(m, s) { broken.push(verify.FailureId.invariant("locks", verify.FailureKind.Custom("deadlock"))) }
+    }
+}
+
+pub fn explore(m: Owners) -> verify.Proof<Act> {
+    verify.spec<Owners, State, Act>(m).try_explore(.{ name: "owners" }).verdict
+}
+
+pub fn two_owners_leave(locking: Locking) -> Owners {
+    Owners {
+        initial: [.Owner, .Owner, .Absent],
+        ops: [.Leave { who: 0 }, .Leave { who: 1 }, .Unused, .Unused, .Unused],
+        locking,
+    }
+}
+
+pub fn owners_turn_over(locking: Locking) -> Owners {
+    Owners {
+        initial: [.Owner, .Admin, .Admin],
+        ops: [.Promote { target: 1, by: 0 }, .Promote { target: 2, by: 0 }, .Leave { who: 0 }, .Leave { who: 1 }, .Leave { who: 2 }],
+        locking,
+    }
+}
+
+pub fn ownership_transferred(locking: Locking) -> Owners {
+    Owners {
+        initial: [.Owner, .Admin, .Admin],
+        ops: [.Promote { target: 1, by: 0 }, .Transfer { from: 0, to: 2 }, .Leave { who: 1 }, .Leave { who: 2 }, .Unused],
+        locking,
+    }
+}
+
+priv fn every_op() -> Vec<Op> {
+    let ops: Vec<Op> = [.Unused]
+    for a in 0..USERS {
+        ops.push(.Leave { who: a })
+        ops.push(.JoinAsOwner { who: a })
+        for b in 0..USERS {
+            ops.push(.Demote { target: a, by: b })
+            if a != b {
+                ops.push(.Promote { target: a, by: b })
+                ops.push(.Transfer { from: a, to: b })
+            }
+        }
+    }
+    ops
+}
+
+priv fn every_start_with_an_owner() -> Vec<[Role; 3]> {
+    let roles: [Role; 3] = [.Absent, .Admin, .Owner]
+    let starts: Vec<[Role; 3]> = []
+    for x in 0..3 { for c in 0..3 { for d in 0..3 {
+        let rows: [Role; 3] = [roles[x], roles[c], roles[d]]
+        if owner_count(rows) > 0 { starts.push(rows) }
+    } } }
+    starts
+}
+
+@derive(Copy)
+pub struct Tally { pub explored: u64, pub violated: u64 }
+
+pub fn every_three_transactions(locking: Locking) -> Tally {
+    let ops = every_op()
+    let t = Tally { explored: 0, violated: 0 }
+    for initial in every_start_with_an_owner() {
+        for a in 0..ops.len() { for b in a..ops.len() { for c in b..ops.len() {
+            let m = Owners { initial, ops: [ops[a], ops[b], ops[c], .Unused, .Unused], locking }
+            t.explored += 1
+            if !(explore(m) is .Proved { .. }) { t.violated += 1 }
+        } } }
+    }
+    t
+}
+
+pub fn first_deadlock(locking: Locking) -> Option<Owners> {
+    let ops = every_op()
+    for initial in every_start_with_an_owner() {
+        for a in 0..ops.len() { for b in a..ops.len() { for c in b..ops.len() {
+            let m = Owners { initial, ops: [ops[a], ops[b], ops[c], .Unused, .Unused], locking, deadlock_is_failure: true }
+            if explore(m) is .Violated { .. } { return .Some(m) }
+        } } }
+    }
+    .None
+}

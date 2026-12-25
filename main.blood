@@ -1,0 +1,77 @@
+namespace blood_playground
+
+priv fn role_name(r: owners.Role) -> str {
+    match r { .Absent => "-", .Admin => "ADMIN", .Owner => "OWNER" }
+}
+
+priv fn user_name(user: u64) -> str {
+    if user == 0 { "X" } else if user == 1 { "C" } else { "D" }
+}
+
+priv fn op_name(op: owners.Op) -> str {
+    match op {
+        .Unused => "-",
+        .Promote { target, .. } => "${user_name(target)} を OWNER にする",
+        .Transfer { from, to } => "${user_name(from)} から ${user_name(to)} へ譲渡",
+        .Demote { target, .. } => "${user_name(target)} を ADMIN にする",
+        .Leave { who } => "${user_name(who)} の離脱",
+        .JoinAsOwner { who } => "${user_name(who)} が OWNER として参加",
+    }
+}
+
+priv fn moment(before: owners.State, after: owners.State, tx: u64) -> str {
+    match before.phase[tx] {
+        .Idle => "権限を確認",
+        .Guarded => if before.to_lock[tx] == after.to_lock[tx] { "トランザクション開始" } else { "ロックする OWNER 行を決める" },
+        .Locking => if before.row_lock == after.row_lock { "待っていた行はもう OWNER でなく、何もロックせず進む" } else { "OWNER 行をロック" },
+        .Write | .WriteSecond => if after.phase[tx] is .Done { "対象が居らず取り消し" } else { "行を書き換え (未 commit)" },
+        .Count => if after.phase[tx] is .Done { "OWNER が 0 人なので取り消し" } else { "OWNER を数える → 1 人以上いる" },
+        .Commit => "commit",
+        .Done => "",
+    }
+}
+
+pub fn story(m: owners.Owners) -> str {
+    let out = ""
+    match owners.explore(m) {
+        .Proved { stats: .Graph { states, .. } } => { out.push("  全 ${states} 状態で OWNER が残る\n") },
+        .Violated { id, witness: .Trace { steps, .. }, .. } => {
+            let states: Vec<owners.State> = []
+            verify.Model.init(m, mut states)
+            let s = states[0]
+            let n: u64 = 0
+            for a in steps {
+                let .Some(after) = verify.Model.step(m, s, a) else { return out }
+                n += 1
+                match a {
+                    .Step { tx } => {
+                        out.push("  ${n}. [${op_name(m.ops[tx])}] ${moment(s, after, tx)}")
+                        if s.phase[tx] is .Commit {
+                            out.push("  X=${role_name(after.committed[0])} C=${role_name(after.committed[1])} D=${role_name(after.committed[2])}")
+                        }
+                    },
+                    .AbortDeadlocked { tx } => { out.push("  ${n}. [${op_name(m.ops[tx])}] デッドロックで中断") },
+                }
+                out.push("\n")
+                s = after
+            }
+            out.push("  => ${id.text()}\n")
+        },
+        _ => { out.push("  判定できない\n") },
+    }
+    out
+}
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("ロックなしで OWNER 2 人が同時に離脱\n${story(owners.two_owners_leave(.NoLock))}")?
+    std.sys.Stdio.write_out("\nOWNER の行をロック: 譲渡と昇格の最中に 2 人が離脱\n${story(owners.ownership_transferred(.OwnerRows))}")?
+    std.sys.Stdio.write_out("\n事業所の行をロック: 同じ 4 つの操作\n${story(owners.ownership_transferred(.CompanyRow))}")?
+    let all = owners.every_three_transactions(.OwnerRows)
+    std.sys.Stdio.write_out("\nOWNER の行をロック: 3 つまでの操作 ${all.explored} 通り\n  OWNER が消える組み合わせ: ${all.violated}\n")?
+    if owners.first_deadlock(.OwnerRows) is .Some(m) {
+        std.sys.Stdio.write_out("\nOWNER の行をロック: デッドロックの例\n${story(m)}")?
+    }
+    if owners.first_deadlock(.CompanyRow) is .Some(m) {
+        std.sys.Stdio.write_out("\n事業所の行をロック: デッドロックの例\n${story(m)}")?
+    }
+}

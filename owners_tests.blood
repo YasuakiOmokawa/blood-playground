@@ -1,0 +1,65 @@
+namespace blood_playground.owners_tests
+
+priv fn proved(m: blood_playground.owners.Owners) -> bool {
+    blood_playground.owners.explore(m) is .Proved { .. }
+}
+
+priv fn loses_every_owner(m: blood_playground.owners.Owners) -> bool {
+    if blood_playground.owners.explore(m) is .Violated { id, .. } { id.op == "owners" } else { false }
+}
+
+test "without a lock, two owners leaving at once leave nobody" {
+    assert loses_every_owner(blood_playground.owners.two_owners_leave(.NoLock))
+}
+
+test "locking the owner rows keeps an owner when two owners leave at once" {
+    assert proved(blood_playground.owners.two_owners_leave(.OwnerRows))
+}
+
+test "locking the owner rows still loses every owner when the owners turn over while others wait" {
+    assert loses_every_owner(blood_playground.owners.owners_turn_over(.OwnerRows))
+}
+
+test "the turnover needs all five transactions" {
+    for skipped in 0..blood_playground.owners.TXS {
+        let m = blood_playground.owners.owners_turn_over(.OwnerRows)
+        m.ops[skipped] = .Unused
+        assert proved(m)
+    }
+}
+
+test "locking the company row keeps an owner through the turnover" {
+    assert proved(blood_playground.owners.owners_turn_over(.CompanyRow))
+}
+
+test "locking the owner rows loses every owner when a transfer and a promotion overlap two departures" {
+    assert loses_every_owner(blood_playground.owners.ownership_transferred(.OwnerRows))
+}
+
+test "locking the company row keeps an owner through the transfer" {
+    assert proved(blood_playground.owners.ownership_transferred(.CompanyRow))
+}
+
+test "no three transactions can lose every owner while the owner rows are locked" {
+    let tally = blood_playground.owners.every_three_transactions(.OwnerRows)
+    assert tally.explored > 0
+    assert tally.violated == 0
+}
+
+test "no three transactions can lose every owner while the company row is locked" {
+    let tally = blood_playground.owners.every_three_transactions(.CompanyRow)
+    assert tally.explored > 0
+    assert tally.violated == 0
+}
+
+test "three transactions do lose every owner without a lock" {
+    assert blood_playground.owners.every_three_transactions(.NoLock).violated > 0
+}
+
+test "three transactions can deadlock while the owner rows are locked" {
+    assert blood_playground.owners.first_deadlock(.OwnerRows) is .Some(_)
+}
+
+test "no three transactions deadlock while the company row is locked" {
+    assert blood_playground.owners.first_deadlock(.CompanyRow) is .None
+}
