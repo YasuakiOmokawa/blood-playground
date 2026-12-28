@@ -1,0 +1,6 @@
+out/
+node_modules/
+.venv/
+/two-phase-commit/blood/twophase
+/two-phase-commit/blood-typed/twophase_typed
+/two-phase-commit/blood-fold/twophase_fold

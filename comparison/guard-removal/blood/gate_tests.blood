@@ -1,0 +1,73 @@
+namespace gate
+
+@derive(Eq, Ord, Hash, Copy)
+pub struct State { rm: u32, tm: u8, prepared: u32, sent: u32, commit: bool, abort: bool }
+
+@derive(Eq, Ord, Hash, Copy)
+pub enum Act { TMRcvPrepared { r: u8 }, TMCommit, TMAbort, RMPrepare { r: u8 }, RMChooseToAbort { r: u8 }, RMRcvCommit { r: u8 }, RMRcvAbort { r: u8 } }
+
+@derive(Copy, Eq)
+pub enum Without { Nothing, AllPreparedBeforeCommit, WorkingBeforeAbort, InitBeforeAbortDecision }
+
+@derive(Copy)
+pub struct TwoPhase { n: u8, without: Without = .Nothing }
+
+priv fn rm_of(s: State, r: u8) -> u32 { (s.rm >> (r.to_u32() * 2u32)) & 3u32 }
+priv fn with_rm(s: State, r: u8, v: u32) -> u32 {
+    let shift: u32 = r.to_u32() * 2u32
+    (s.rm & ~(3u32 << shift)) | (v << shift)
+}
+priv fn bit(r: u8) -> u32 { 1u32 << r.to_u32() }
+priv fn everyone(n: u8) -> u32 { (1u32 << n.to_u32()) - 1u32 }
+
+impl verify.Model<State, Act> for TwoPhase {
+    fn init(m: Self, mut out: Vec<State>) {
+        out.push(State { rm: 0u32, tm: 0u8, prepared: 0u32, sent: 0u32, commit: false, abort: false })
+    }
+    fn actions(m: Self, s: State, mut out: Vec<Act>) {
+        if s.tm == 0 && (m.without is .AllPreparedBeforeCommit || s.prepared == everyone(m.n)) { out.push(Act.TMCommit) }
+        if s.tm == 0 || (m.without is .InitBeforeAbortDecision && !s.abort) { out.push(Act.TMAbort) }
+        for r: u8 in 0..m.n {
+            if s.tm == 0 && (s.sent & bit(r)) != 0 { out.push(Act.TMRcvPrepared { r }) }
+            if rm_of(s, r) == 0 { out.push(Act.RMPrepare { r }) }
+            if rm_of(s, r) == 0 || (m.without is .WorkingBeforeAbort && rm_of(s, r) == 1) { out.push(Act.RMChooseToAbort { r }) }
+            if s.commit { out.push(Act.RMRcvCommit { r }) }
+            if s.abort { out.push(Act.RMRcvAbort { r }) }
+        }
+    }
+    fn step(m: Self, s: State, a: Act) -> Option<State> {
+        match a {
+            .TMRcvPrepared { r } => .Some(State { prepared: s.prepared | bit(r), ..s }),
+            .TMCommit => .Some(State { tm: 1u8, commit: true, ..s }),
+            .TMAbort => .Some(State { tm: 2u8, abort: true, ..s }),
+            .RMPrepare { r } => .Some(State { rm: with_rm(s, r, 1u32), sent: s.sent | bit(r), ..s }),
+            .RMChooseToAbort { r } => .Some(State { rm: with_rm(s, r, 3u32), ..s }),
+            .RMRcvCommit { r } => .Some(State { rm: with_rm(s, r, 2u32), ..s }),
+            .RMRcvAbort { r } => .Some(State { rm: with_rm(s, r, 3u32), ..s }),
+        }
+    }
+    fn check(m: Self, s: State, mut broken: Vec<verify.FailureId>) {
+        let aborted: bool = false
+        let committed: bool = false
+        for r: u8 in 0..m.n {
+            if rm_of(s, r) == 3 { aborted = true }
+            if rm_of(s, r) == 2 { committed = true }
+        }
+        if aborted && committed { broken.push(verify.FailureId.invariant("rm", verify.FailureKind.Custom("aborted-and-committed"))) }
+    }
+}
+
+priv fn verdict(without: Without) -> verify.Proof<Act> {
+    verify.spec<TwoPhase, State, Act>(TwoPhase { n: 3, without }).try_explore(.{ name: "twophase" }).verdict
+}
+
+test "written as is, no resource manager aborts while another commits" {
+    verdict(.Nothing).assert_proved()
+}
+test "each guard, once removed, lets one abort while another commits" {
+    verify.assert_all_break([
+        verify.breaks("all prepared before commit", verdict(.AllPreparedBeforeCommit), op: .Some("rm"), kind: .Some(.Custom("aborted-and-committed"))),
+        verify.breaks("working before abort", verdict(.WorkingBeforeAbort), op: .Some("rm"), kind: .Some(.Custom("aborted-and-committed"))),
+        verify.breaks("init before the abort decision", verdict(.InitBeforeAbortDecision), op: .Some("rm"), kind: .Some(.Custom("aborted-and-committed"))),
+    ])
+}

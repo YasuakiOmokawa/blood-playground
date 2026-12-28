@@ -1,0 +1,7 @@
+Package {
+    name: "twophase"
+    version: "0.1.0"
+    entry: "twophase.main"
+    toolchain: "0.0.22"
+    deps: [Dep { name: "verify", source: .Blood }]
+}
