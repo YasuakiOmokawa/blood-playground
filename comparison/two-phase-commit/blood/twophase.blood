@@ -1,0 +1,113 @@
+namespace twophase
+
+@derive(Eq, Ord, Hash, Copy)
+pub struct State { rm: u32, tm: u8, prepared: u32, sent: u32, commit: bool, abort: bool }
+
+@derive(Eq, Ord, Hash, Copy)
+pub enum Act {
+    TMRcvPrepared { r: u8 },
+    TMCommit,
+    TMAbort,
+    RMPrepare { r: u8 },
+    RMChooseToAbort { r: u8 },
+    RMRcvCommit { r: u8 },
+    RMRcvAbort { r: u8 },
+}
+
+@derive(Copy)
+pub struct TwoPhase { n: u8, commit_without_all_prepared: bool = false }
+
+priv fn rm_of(s: State, r: u8) -> u32 { (s.rm >> (r.to_u32() * 2u32)) & 3u32 }
+priv fn with_rm(s: State, r: u8, v: u32) -> u32 {
+    let shift: u32 = r.to_u32() * 2u32
+    (s.rm & ~(3u32 << shift)) | (v << shift)
+}
+priv fn bit(r: u8) -> u32 { 1u32 << r.to_u32() }
+priv fn everyone(n: u8) -> u32 { (1u32 << n.to_u32()) - 1u32 }
+
+impl verify.Model<State, Act> for TwoPhase {
+    fn init(m: Self, mut out: Vec<State>) {
+        out.push(State { rm: 0u32, tm: 0u8, prepared: 0u32, sent: 0u32, commit: false, abort: false })
+    }
+    fn actions(m: Self, s: State, mut out: Vec<Act>) {
+        if s.tm == 0 {
+            if m.commit_without_all_prepared || s.prepared == everyone(m.n) { out.push(Act.TMCommit) }
+            out.push(Act.TMAbort)
+        }
+        for r: u8 in 0..m.n {
+            if s.tm == 0 && (s.sent & bit(r)) != 0 { out.push(Act.TMRcvPrepared { r }) }
+            if rm_of(s, r) == 0 {
+                out.push(Act.RMPrepare { r })
+                out.push(Act.RMChooseToAbort { r })
+            }
+            if s.commit { out.push(Act.RMRcvCommit { r }) }
+            if s.abort { out.push(Act.RMRcvAbort { r }) }
+        }
+    }
+    fn step(m: Self, s: State, a: Act) -> Option<State> {
+        match a {
+            .TMRcvPrepared { r } => .Some(State { prepared: s.prepared | bit(r), ..s }),
+            .TMCommit => .Some(State { tm: 1u8, commit: true, ..s }),
+            .TMAbort => .Some(State { tm: 2u8, abort: true, ..s }),
+            .RMPrepare { r } => .Some(State { rm: with_rm(s, r, 1u32), sent: s.sent | bit(r), ..s }),
+            .RMChooseToAbort { r } => .Some(State { rm: with_rm(s, r, 3u32), ..s }),
+            .RMRcvCommit { r } => .Some(State { rm: with_rm(s, r, 2u32), ..s }),
+            .RMRcvAbort { r } => .Some(State { rm: with_rm(s, r, 3u32), ..s }),
+        }
+    }
+    fn check(m: Self, s: State, mut broken: Vec<verify.FailureId>) {
+        let aborted: bool = false
+        let committed: bool = false
+        for r: u8 in 0..m.n {
+            if rm_of(s, r) == 3 { aborted = true }
+            if rm_of(s, r) == 2 { committed = true }
+        }
+        if aborted && committed {
+            broken.push(verify.FailureId.invariant("rm", verify.FailureKind.Custom("aborted-and-committed")))
+        }
+    }
+}
+
+impl verify.Named<Act> for TwoPhase {
+    fn action_name(_m: Self, a: Act) -> str {
+        match a {
+            .TMRcvPrepared { r } => "TMRcvPrepared($r)",
+            .TMCommit => "TMCommit",
+            .TMAbort => "TMAbort",
+            .RMPrepare { r } => "RMPrepare($r)",
+            .RMChooseToAbort { r } => "RMChooseToAbort($r)",
+            .RMRcvCommit { r } => "RMRcvCommitMsg($r)",
+            .RMRcvAbort { r } => "RMRcvAbortMsg($r)",
+        }
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    try {
+        let args = std.os.args()
+        let n: u8 = std.num.parse_u64(args[0])?.to_u8()
+        let broken: bool = args.len() > 1 && args[1] == "bug"
+        let m = TwoPhase { n, commit_without_all_prepared: broken }
+        let found = verify.spec<TwoPhase, State, Act>(m).try_explore(.{ name: "twophase" })
+        match found.verdict {
+            .Proved { stats: .Graph { states, edges, depth, .. } } => {
+                std.sys.Stdio.write_out("proved: $states distinct states, $edges edges, depth $depth\n")?
+                0u8
+            },
+            .Violated { id, witness: .Trace { steps, .. }, .. } => {
+                let names: Vec<str> = []
+                for a in steps { names.push(verify.Named.action_name(m, a)) }
+                let path = std.text.join(names, " -> ")
+                std.sys.Stdio.write_out("violated: ${id.text()} after ${steps.len()} steps: $path\n")?
+                1u8
+            },
+            _ => {
+                std.sys.Stdio.write_out("undecided\n")?
+                2u8
+            },
+        }
+    } catch {
+        std.sys.IoError { .. } => 3u8,
+        std.Malformed { .. } | std.Overflow { .. } => 4u8,
+    }
+}

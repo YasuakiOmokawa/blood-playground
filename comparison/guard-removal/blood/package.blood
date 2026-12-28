@@ -1,0 +1,6 @@
+Package {
+    name: "gate"
+    version: "0.1.0"
+    toolchain: "0.0.22"
+    test_deps: [Dep { name: "verify", source: .Blood }]
+}

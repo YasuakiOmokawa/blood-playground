@@ -15,6 +15,7 @@ bash tla/check.sh            # 同じ OWNER のモデルを TLA+ (TLC 1.7.4) で
 | `owners.blood` | 離脱・譲渡・昇格・降格・OWNER としての参加と、OWNER 行のロック |
 | `current_company.blood` | 除名と、現在の事業所の切り替え |
 | `tla/Owners.tla` | `owners.blood` の反例の 4 つの操作を PlusCal で書いたもの |
+| `comparison/` | Blood の `verify` を、TLA+、Quint、TypeScript の自作と比べた検証コード ([README](comparison/README.md)) |
 
 ## 分かったこと
 
