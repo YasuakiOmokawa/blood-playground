@@ -1,0 +1,151 @@
+namespace shrinkbench
+
+priv fn ints(mut t: std.Tape) -> Vec<u64> { t.vec<u64>(32) { mut t => t.uint_span(0, 1000) } }
+priv fn lists(mut t: std.Tape) -> Vec<Vec<u64>> { t.vec<Vec<u64>>(16) { mut t => t.vec<u64>(16) { mut t => t.uint_span(0, 1000) } } }
+
+priv fn json(xs: Vec<u64>) -> str {
+    let parts: Vec<str> = []
+    for x in xs { parts.push("$x") }
+    "[${std.text.join(parts, ",")}]"
+}
+priv fn json2(xss: Vec<Vec<u64>>) -> str {
+    let parts: Vec<str> = []
+    for xs in xss { parts.push(json(xs)) }
+    "[${std.text.join(parts, ",")}]"
+}
+priv fn distinct(xs: Vec<u64>) -> u64 {
+    let seen: Set<u64> = Set.new<u64>()
+    for x in xs { seen.insert(x) }
+    seen.len()
+}
+
+priv fn reverse(o: verify.TrialOptions) -> verify.Proof<()> {
+    verify.check(o) { mut t =>
+        let xs = ints(mut t)
+        t.show("v", json(xs))
+        let same: bool = true
+        for i in 0..xs.len() { if xs[i] != xs[xs.len() - 1 - i] { same = false } }
+        same
+    }
+}
+priv fn lengthlist(o: verify.TrialOptions) -> verify.Proof<()> {
+    verify.check(o) { mut t =>
+        let n = t.uint_span(1, 100)
+        let xs: Vec<u64> = []
+        for _i in 0..n { xs.push(t.uint_span(0, 1000)) }
+        t.show("v", json(xs))
+        let most: u64 = 0
+        for x in xs { if x > most { most = x } }
+        most < 900
+    }
+}
+priv fn distinct3(o: verify.TrialOptions) -> verify.Proof<()> {
+    verify.check(o) { mut t =>
+        let xs = ints(mut t)
+        t.show("v", json(xs))
+        distinct(xs) < 3
+    }
+}
+priv fn nestedlists(o: verify.TrialOptions) -> verify.Proof<()> {
+    verify.check(o) { mut t =>
+        let xss = lists(mut t)
+        t.show("v", json2(xss))
+        let total: u64 = 0
+        for xs in xss { total += xs.len() }
+        total <= 10
+    }
+}
+priv fn diff_zero(o: verify.TrialOptions) -> verify.Proof<()> {
+    verify.check(o) { mut t =>
+        let x = t.uint_span(0, 100)
+        let y = t.uint_span(0, 100)
+        t.show("v", "[$x,$y]")
+        x < 10 || x != y
+    }
+}
+priv fn diff_small(o: verify.TrialOptions) -> verify.Proof<()> {
+    verify.check(o) { mut t =>
+        let x = t.uint_span(0, 100)
+        let y = t.uint_span(0, 100)
+        t.show("v", "[$x,$y]")
+        let d: u64 = if x > y { x - y } else { y - x }
+        x < 10 || d < 1 || d > 4
+    }
+}
+priv fn coupling(o: verify.TrialOptions) -> verify.Proof<()> {
+    verify.check(o) { mut t =>
+        let xs = t.vec<u64>(11) { mut t => t.uint_span(0, 10) }
+        let valid: bool = true
+        for x in xs { if x >= xs.len() { valid = false } }
+        t.assume(valid)
+        t.show("v", json(xs))
+        let ok: bool = true
+        if valid {
+            for i in 0..xs.len() {
+                let j = xs[i]
+                if j != i && xs[j] == i { ok = false }
+            }
+        }
+        ok
+    }
+}
+priv fn deletion(o: verify.TrialOptions) -> verify.Proof<()> {
+    verify.check(o) { mut t =>
+        let xs = ints(mut t)
+        t.assume(xs.len() > 0)
+        if xs.len() == 0 { return true }
+        let x = xs[t.pick(xs.len())]
+        t.show("v", "[${json(xs)},$x]")
+        let rest: Vec<u64> = []
+        let removed: bool = false
+        for y in xs {
+            if !removed && y == x { removed = true } else { rest.push(y) }
+        }
+        !rest.contains(x)
+    }
+}
+priv fn large_union(o: verify.TrialOptions) -> verify.Proof<()> {
+    verify.check(o) { mut t =>
+        let xss = lists(mut t)
+        t.show("v", json2(xss))
+        let all: Vec<u64> = []
+        for xs in xss { for x in xs { all.push(x) } }
+        distinct(all) < 5
+    }
+}
+
+priv fn run(subject: str, o: verify.TrialOptions) -> verify.Proof<()> {
+    if subject == "reverse" { reverse(o) }
+    else if subject == "lengthlist" { lengthlist(o) }
+    else if subject == "distinct" { distinct3(o) }
+    else if subject == "nestedlists" { nestedlists(o) }
+    else if subject == "diff_zero" { diff_zero(o) }
+    else if subject == "diff_small" { diff_small(o) }
+    else if subject == "coupling" { coupling(o) }
+    else if subject == "deletion" { deletion(o) }
+    else { large_union(o) }
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    try {
+        let args = std.os.args()
+        let subject = args[0].clone()
+        let seeds = std.num.parse_u64(args[1])?
+        let replays = std.num.parse_u64(args[2])?
+        for k in 1..=seeds {
+            let seed: u64 = k * 7919000
+            let proof = run(subject, .{ seed, trials: 1000, shrink_replays: replays, name: subject.clone() })
+            match proof {
+                .Violated { detail, witness: .Tape { witness }, .. } => {
+                    std.sys.Stdio.write_out("$subject\t$k\tfound\t${witness.shrink.replays}\t${witness.shrink.draws_before}\t${witness.shrink.draws_after}\t$detail\n")?
+                },
+                .Sampled { accepted, .. } => { std.sys.Stdio.write_out("$subject\t$k\tnotfound\t$accepted\n")? },
+                _ => { std.sys.Stdio.write_out("$subject\t$k\tother\n")? },
+            }
+        }
+        0u8
+    } catch {
+        std.sys.IoError { .. } => 3u8,
+        std.Malformed { .. } | std.Overflow { .. } => 4u8,
+    }
+}
